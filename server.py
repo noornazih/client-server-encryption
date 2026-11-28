@@ -155,7 +155,6 @@ def printable(data):
 
 
 # Key schedule: 64-bit key -> 16 subkeys of 48 bits
-
 def generate_subkeys(key):
     if len(key) != 8:
         raise ValueError("Incorrect DES key length")
@@ -189,7 +188,6 @@ def generate_subkeys(key):
 
 
 # Round function f(R, K)
-
 def f_function(right, subkey, round_number, subkey_number):
     # Step 4: Expansion E, 32 -> 48 bits
     expanded = permute(right, E)
@@ -219,9 +217,20 @@ def f_function(right, subkey, round_number, subkey_number):
     print("  f = P(S-box output)".ljust(26) + f"= {group(result, 4)}  (hex {bits_to_hex(result)})")
     return result
 
+# One complete DES round (Feistel structure)
+def des_round(left, right, subkey, round_number, subkey_number):
+    """One complete round: L(i) = R(i-1) and R(i) = L(i-1) XOR f(R(i-1), K(i))."""
+    print(f"\n--- Round {round_number} (uses K{subkey_number}) ---")
+    f_result = f_function(right, subkey, round_number, subkey_number)   # Steps 4-7
+    new_left = right                                                     # Step 8: L(i) = R(i-1)
+    new_right = xor(left, f_result)                                      # Step 8: R(i) = L(i-1) XOR f
+    print(f"  L{round_number} = R{round_number - 1}".ljust(26)
+          + f"= {group(new_left, 4)}  (hex {bits_to_hex(new_left)})")
+    print(f"  R{round_number} = L{round_number - 1} XOR f".ljust(26)
+          + f"= {group(new_right, 4)}  (hex {bits_to_hex(new_right)})")
+    return new_left, new_right
 
 # One 64-bit block through all 16 rounds
-
 def des_block(block, subkeys, decrypting=False):
     bits = bytes_to_bits(block)
     print(f"Input block (binary)  : {group(bits, 8)}")
@@ -233,20 +242,12 @@ def des_block(block, subkeys, decrypting=False):
     print(f"L0                    : {group(left, 4)}  (hex {bits_to_hex(left)})")
     print(f"R0                    : {group(right, 4)}  (hex {bits_to_hex(right)})")
 
-    # 16 Feistel rounds: L(i) = R(i-1), R(i) = L(i-1) XOR f(R(i-1), K(i))
+    # 16 Feistel rounds, each one done by des_round()
     for i in range(16):
         round_number = i + 1
         # Decryption uses the same rounds with the subkeys in reverse order
         subkey_number = 16 - i if decrypting else round_number
-        print(f"\n--- Round {round_number} (uses K{subkey_number}) ---")
-        f_result = f_function(right, subkeys[subkey_number - 1], round_number, subkey_number)
-        new_left = right
-        new_right = xor(left, f_result)
-        print(f"  L{round_number} = R{round_number - 1}".ljust(26)
-              + f"= {group(new_left, 4)}  (hex {bits_to_hex(new_left)})")
-        print(f"  R{round_number} = L{round_number - 1} XOR f".ljust(26)
-              + f"= {group(new_right, 4)}  (hex {bits_to_hex(new_right)})")
-        left, right = new_left, new_right
+        left, right = des_round(left, right, subkeys[subkey_number - 1], round_number, subkey_number)
 
     # Final swap (R16 L16), then the Final Permutation IP^-1
     swapped = right + left
@@ -258,7 +259,6 @@ def des_block(block, subkeys, decrypting=False):
 
 
 # ECB mode: every 8-byte block is processed independently with the same key
-
 class _DESCipher:
     def __init__(self, key, mode):
         if mode != DES.MODE_ECB:
@@ -296,7 +296,6 @@ class DES:
 
 
 # PKCS#7 padding (block size 8 bytes for DES)
-
 def unpad(data, block_size):
     # Read the last byte to know how many padding bytes to remove, and check them
     if len(data) == 0 or len(data) % block_size != 0:

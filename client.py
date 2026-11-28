@@ -218,6 +218,19 @@ def f_function(right, subkey, round_number, subkey_number):
     print("  f = P(S-box output)".ljust(26) + f"= {group(result, 4)}  (hex {bits_to_hex(result)})")
     return result
 
+# One complete DES round (Feistel structure)
+
+def des_round(left, right, subkey, round_number, subkey_number):
+    """One complete round: L(i) = R(i-1) and R(i) = L(i-1) XOR f(R(i-1), K(i))."""
+    print(f"\n--- Round {round_number} (uses K{subkey_number}) ---")
+    f_result = f_function(right, subkey, round_number, subkey_number)   # Steps 4-7
+    new_left = right                                                     # Step 8: L(i) = R(i-1)
+    new_right = xor(left, f_result)                                      # Step 8: R(i) = L(i-1) XOR f
+    print(f"  L{round_number} = R{round_number - 1}".ljust(26)
+          + f"= {group(new_left, 4)}  (hex {bits_to_hex(new_left)})")
+    print(f"  R{round_number} = L{round_number - 1} XOR f".ljust(26)
+          + f"= {group(new_right, 4)}  (hex {bits_to_hex(new_right)})")
+    return new_left, new_right
 
 # One 64-bit block through all 16 rounds
 
@@ -232,20 +245,12 @@ def des_block(block, subkeys, decrypting=False):
     print(f"L0                    : {group(left, 4)}  (hex {bits_to_hex(left)})")
     print(f"R0                    : {group(right, 4)}  (hex {bits_to_hex(right)})")
 
-    # 16 Feistel rounds: L(i) = R(i-1), R(i) = L(i-1) XOR f(R(i-1), K(i))
+    # 16 Feistel rounds, each one done by des_round()
     for i in range(16):
         round_number = i + 1
         # Decryption uses the same rounds with the subkeys in reverse order
         subkey_number = 16 - i if decrypting else round_number
-        print(f"\n--- Round {round_number} (uses K{subkey_number}) ---")
-        f_result = f_function(right, subkeys[subkey_number - 1], round_number, subkey_number)
-        new_left = right
-        new_right = xor(left, f_result)
-        print(f"  L{round_number} = R{round_number - 1}".ljust(26)
-              + f"= {group(new_left, 4)}  (hex {bits_to_hex(new_left)})")
-        print(f"  R{round_number} = L{round_number - 1} XOR f".ljust(26)
-              + f"= {group(new_right, 4)}  (hex {bits_to_hex(new_right)})")
-        left, right = new_left, new_right
+        left, right = des_round(left, right, subkeys[subkey_number - 1], round_number, subkey_number)
 
     # Final swap (R16 L16), then the Final Permutation IP^-1
     swapped = right + left

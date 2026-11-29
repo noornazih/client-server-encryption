@@ -1,335 +1,586 @@
+import json
+import math
+import os
+import secrets
 import socket
 
-# DES implemented manually (no cryptography libraries), following FIPS 46-3.
-# Prints every step of every round so the output can be compared with the
-# manual DES computation (Appendix A).
+
+def bytes_to_int(data):
+    return int.from_bytes(data, "big")
 
 
-# DES tables (FIPS 46-3)
-
-# Initial Permutation (IP)
-IP = [58, 50, 42, 34, 26, 18, 10, 2,
-      60, 52, 44, 36, 28, 20, 12, 4,
-      62, 54, 46, 38, 30, 22, 14, 6,
-      64, 56, 48, 40, 32, 24, 16, 8,
-      57, 49, 41, 33, 25, 17, 9, 1,
-      59, 51, 43, 35, 27, 19, 11, 3,
-      61, 53, 45, 37, 29, 21, 13, 5,
-      63, 55, 47, 39, 31, 23, 15, 7]
-
-# Final Permutation (IP^-1), the inverse of IP
-IP_INV = [40, 8, 48, 16, 56, 24, 64, 32,
-          39, 7, 47, 15, 55, 23, 63, 31,
-          38, 6, 46, 14, 54, 22, 62, 30,
-          37, 5, 45, 13, 53, 21, 61, 29,
-          36, 4, 44, 12, 52, 20, 60, 28,
-          35, 3, 43, 11, 51, 19, 59, 27,
-          34, 2, 42, 10, 50, 18, 58, 26,
-          33, 1, 41, 9, 49, 17, 57, 25]
-
-# Permuted Choice 1 (64 -> 56 bits, drops the 8 parity bits)
-PC1 = [57, 49, 41, 33, 25, 17, 9,
-       1, 58, 50, 42, 34, 26, 18,
-       10, 2, 59, 51, 43, 35, 27,
-       19, 11, 3, 60, 52, 44, 36,
-       63, 55, 47, 39, 31, 23, 15,
-       7, 62, 54, 46, 38, 30, 22,
-       14, 6, 61, 53, 45, 37, 29,
-       21, 13, 5, 28, 20, 12, 4]
-
-# Permuted Choice 2 (56 -> 48 bits, makes each round subkey)
-PC2 = [14, 17, 11, 24, 1, 5,
-       3, 28, 15, 6, 21, 10,
-       23, 19, 12, 4, 26, 8,
-       16, 7, 27, 20, 13, 2,
-       41, 52, 31, 37, 47, 55,
-       30, 40, 51, 45, 33, 48,
-       44, 49, 39, 56, 34, 53,
-       46, 42, 50, 36, 29, 32]
-
-# Number of left shifts for C and D in each of the 16 rounds
-SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1]
-
-# Expansion (32 -> 48 bits)
-E = [32, 1, 2, 3, 4, 5,
-     4, 5, 6, 7, 8, 9,
-     8, 9, 10, 11, 12, 13,
-     12, 13, 14, 15, 16, 17,
-     16, 17, 18, 19, 20, 21,
-     20, 21, 22, 23, 24, 25,
-     24, 25, 26, 27, 28, 29,
-     28, 29, 30, 31, 32, 1]
-
-# Permutation P (32 -> 32 bits, applied after the S-boxes)
-P = [16, 7, 20, 21, 29, 12, 28, 17,
-     1, 15, 23, 26, 5, 18, 31, 10,
-     2, 8, 24, 14, 32, 27, 3, 9,
-     19, 13, 30, 6, 22, 11, 4, 25]
-
-# The 8 S-boxes: each has 4 rows (0-3) and 16 columns (0-15)
-S_BOXES = [
-    # S1
-    [[14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7],
-     [0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8],
-     [4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0],
-     [15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13]],
-    # S2
-    [[15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10],
-     [3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5],
-     [0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15],
-     [13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9]],
-    # S3
-    [[10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8],
-     [13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1],
-     [13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7],
-     [1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12]],
-    # S4
-    [[7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15],
-     [13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9],
-     [10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4],
-     [3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14]],
-    # S5
-    [[2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9],
-     [14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6],
-     [4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14],
-     [11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3]],
-    # S6
-    [[12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11],
-     [10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8],
-     [9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6],
-     [4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13]],
-    # S7
-    [[4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1],
-     [13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6],
-     [1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2],
-     [6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12]],
-    # S8
-    [[13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7],
-     [1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2],
-     [7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8],
-     [2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11]],
-]
+def int_to_bytes(number, length):
+    return number.to_bytes(length, "big")
 
 
-# Helper functions (bits are kept as strings of '0' and '1' so they can be
-# printed and compared with the handwritten working)
-
-def bytes_to_bits(data):
-    """Turn bytes into a string of bits, 8 bits per byte."""
-    return "".join(format(byte, "08b") for byte in data)
+def to_hex(data):
+    return data.hex().upper()
 
 
-def bits_to_bytes(bits):
-    """Turn a string of bits back into bytes."""
-    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+def short(hex_text, keep=16):
+    """Shortens a long hex value so the output stays readable."""
+    hex_text = hex_text.upper()
+    if len(hex_text) <= 2 * keep + 3:
+        return hex_text
+    return f"{hex_text[:keep]}...{hex_text[-keep:]} ({len(hex_text) * 4} bits)"
 
 
-def bits_to_hex(bits):
-    """Show a bit string as uppercase hex (4 bits per hex digit)."""
-    return format(int(bits, 2), "0" + str(len(bits) // 4) + "X")
+def int_hex(number):
+    """Hex of a big integer (used to print and store keys)."""
+    return format(number, "X")
 
 
-def group(bits, size):
-    """Put a space every `size` bits so the output is easy to read."""
-    return " ".join(bits[i:i + size] for i in range(0, len(bits), size))
+def constant_time_equal(a, b):
+    """Compares two byte strings without stopping at the first difference."""
+    if len(a) != len(b):
+        return False
+    difference = 0
+    for x, y in zip(a, b):
+        difference |= x ^ y
+    return difference == 0
 
 
-def permute(bits, table):
-    """Output bit n = input bit table[n] (tables count from 1)."""
-    return "".join(bits[position - 1] for position in table)
+def canonical_json(data):
+    """The exact bytes that get signed: keys sorted, no spaces."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def xor(a, b):
-    """XOR two bit strings: 1 if the bits differ, 0 if they are the same."""
-    return "".join("1" if x != y else "0" for x, y in zip(a, b))
+# Modular exponentiation (square-and-multiply), used by RSA and Diffie-Hellman
 
-
-def left_shift(bits, n):
-    """Rotate left by n: the bits that fall off the front go to the end."""
-    return bits[n:] + bits[:n]
-
-
-def printable(data):
-    """Show bytes as text, with non-printable bytes (like padding) as hex."""
-    return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02X}" for b in data)
-
-
-# Key schedule: 64-bit key -> 16 subkeys of 48 bits
-def generate_subkeys(key):
-    if len(key) != 8:
-        raise ValueError("Incorrect DES key length")
-
-    key_bits = bytes_to_bits(key)
-    print("\n================ DES KEY SCHEDULE ================")
-    print(f"Key (text)        : {printable(key)}")
-    print(f"Key (hex)         : {bits_to_hex(key_bits)}")
-    print(f"Key (binary)      : {group(key_bits, 8)}")
-
-    # PC-1: 64 -> 56 bits, then split into C0 and D0 (28 bits each)
-    pc1_bits = permute(key_bits, PC1)
-    c, d = pc1_bits[:28], pc1_bits[28:]
-    print(f"PC-1 (56 bits)    : {group(pc1_bits, 7)}")
-    print(f"C0                : {group(c, 7)}")
-    print(f"D0                : {group(d, 7)}")
-
-    subkeys = []
-    for round_number in range(16):
-        # Shift C and D left by 1 or 2, then PC-2 picks 48 of the 56 bits
-        c = left_shift(c, SHIFTS[round_number])
-        d = left_shift(d, SHIFTS[round_number])
-        subkey = permute(c + d, PC2)
-        subkeys.append(subkey)
-        print(f"Round {round_number + 1:>2}: shift {SHIFTS[round_number]}  "
-              f"C{round_number + 1} = {group(c, 7)}  "
-              f"D{round_number + 1} = {group(d, 7)}")
-        print(f"          K{round_number + 1:<2} = {group(subkey, 6)}  "
-              f"(hex {bits_to_hex(subkey)})")
-    return subkeys
-
-
-# Round function f(R, K)
-def f_function(right, subkey, round_number, subkey_number):
-    # Step 4: Expansion E, 32 -> 48 bits
-    expanded = permute(right, E)
-    print(f"  E(R{round_number - 1})".ljust(26) + f"= {group(expanded, 6)}")
-
-    # Step 5: XOR with the round subkey (the only place the key is used)
-    mixed = xor(expanded, subkey)
-    print(f"  K{subkey_number}".ljust(26) + f"= {group(subkey, 6)}")
-    print(f"  E(R{round_number - 1}) XOR K{subkey_number}".ljust(26) + f"= {group(mixed, 6)}")
-
-    # Step 6: S-boxes, 8 x (6 bits -> 4 bits) = 32 bits
-    sbox_output = ""
-    print("  S-box lookups (row = outer bits, column = middle 4 bits):")
-    for box in range(8):
-        six_bits = mixed[box * 6:(box + 1) * 6]
-        row = int(six_bits[0] + six_bits[5], 2)
-        column = int(six_bits[1:5], 2)
-        value = S_BOXES[box][row][column]
-        four_bits = format(value, "04b")
-        sbox_output += four_bits
-        print(f"    S{box + 1}: input {six_bits}  row {six_bits[0]}{six_bits[5]} = {row}  "
-              f"column {six_bits[1:5]} = {column:>2}  value {value:>2}  output {four_bits}")
-    print("  S-box output".ljust(26) + f"= {group(sbox_output, 4)}")
-
-    # Step 7: Permutation P
-    result = permute(sbox_output, P)
-    print("  f = P(S-box output)".ljust(26) + f"= {group(result, 4)}  (hex {bits_to_hex(result)})")
+def mod_pow(base, exponent, modulus):
+    """Computes (base ^ exponent) mod modulus without huge numbers."""
+    result = 1
+    base = base % modulus
+    while exponent > 0:
+        if exponent & 1:                        # current bit is 1: multiply
+            result = (result * base) % modulus
+        base = (base * base) % modulus          # square for the next bit
+        exponent >>= 1
     return result
 
-# One complete DES round (Feistel structure)
-def des_round(left, right, subkey, round_number, subkey_number):
-    """One complete round: L(i) = R(i-1) and R(i) = L(i-1) XOR f(R(i-1), K(i))."""
-    print(f"\n--- Round {round_number} (uses K{subkey_number}) ---")
-    f_result = f_function(right, subkey, round_number, subkey_number)   # Steps 4-7
-    new_left = right                                                     # Step 8: L(i) = R(i-1)
-    new_right = xor(left, f_result)                                      # Step 8: R(i) = L(i-1) XOR f
-    print(f"  L{round_number} = R{round_number - 1}".ljust(26)
-          + f"= {group(new_left, 4)}  (hex {bits_to_hex(new_left)})")
-    print(f"  R{round_number} = L{round_number - 1} XOR f".ljust(26)
-          + f"= {group(new_right, 4)}  (hex {bits_to_hex(new_right)})")
-    return new_left, new_right
 
-# One 64-bit block through all 16 rounds
-def des_block(block, subkeys, decrypting=False):
-    bits = bytes_to_bits(block)
-    print(f"Input block (binary)  : {group(bits, 8)}")
+# SHA-256 (FIPS 180-4)
 
-    # Step 2: Initial Permutation, then split into L0 and R0
-    bits = permute(bits, IP)
-    left, right = bits[:32], bits[32:]
-    print(f"After IP              : {group(bits, 8)}")
-    print(f"L0                    : {group(left, 4)}  (hex {bits_to_hex(left)})")
-    print(f"R0                    : {group(right, 4)}  (hex {bits_to_hex(right)})")
-
-    # 16 Feistel rounds, each one done by des_round()
-    for i in range(16):
-        round_number = i + 1
-        # Decryption uses the same rounds with the subkeys in reverse order
-        subkey_number = 16 - i if decrypting else round_number
-        left, right = des_round(left, right, subkeys[subkey_number - 1], round_number, subkey_number)
-
-    # Final swap (R16 L16), then the Final Permutation IP^-1
-    swapped = right + left
-    output = permute(swapped, IP_INV)
-    print(f"\nSwap halves (R16 L16) : {group(swapped, 8)}")
-    print(f"After IP^-1           : {group(output, 8)}")
-    print(f"Output block (hex)    : {bits_to_hex(output)}")
-    return bits_to_bytes(output)
-
-
-# ECB mode: every 8-byte block is processed independently with the same key
-class _DESCipher:
-    def __init__(self, key, mode):
-        if mode != DES.MODE_ECB:
-            raise ValueError("Only ECB mode is implemented")
-        self.subkeys = generate_subkeys(key)
-
-    def _process(self, data, decrypting):
-        if len(data) % 8 != 0:
-            raise ValueError("Data must be a multiple of 8 bytes (64-bit blocks)")
-        title = "DECRYPTION" if decrypting else "ENCRYPTION"
-        result = b""
-        total = len(data) // 8
-        for i in range(0, len(data), 8):
-            block = data[i:i + 8]
-            print(f"\n================ DES {title} - Block {i // 8 + 1} of {total} ================")
-            print(f"Input block (text)    : {printable(block)}")
-            print(f"Input block (hex)     : {block.hex().upper()}")
-            result += des_block(block, self.subkeys, decrypting)
-        print(f"\n================ END OF DES {title} ================\n")
-        return result
-
-    def encrypt(self, plaintext):
-        return self._process(plaintext, decrypting=False)
-
-    def decrypt(self, ciphertext):
-        return self._process(ciphertext, decrypting=True)
-
-
-class DES:
-    MODE_ECB = 1
-
-    @staticmethod
-    def new(key, mode):
-        return _DESCipher(key, mode)
-
-
-# PKCS#7 padding (block size 8 bytes for DES)
-def unpad(data, block_size):
-    # Read the last byte to know how many padding bytes to remove, and check them
-    if len(data) == 0 or len(data) % block_size != 0:
-        raise ValueError("Padding is incorrect.")
-    n = data[-1]
-    if n < 1 or n > block_size or data[-n:] != bytes([n]) * n:
-        raise ValueError("Padding is incorrect.")
-    return data[:-n]
-
-
-# End of manual DES
-
-HOST = "127.0.0.1"
-PORT = 8000 
-DES_key = b"BANK2026"   # 8 bytes, 64 bits, 56 bits effective key length
-
-
-def decrypt(ciphertext):
-    cipher = DES.new(DES_key, DES.MODE_ECB)
-    return unpad(cipher.decrypt(ciphertext), 8).decode("utf-8") # Remove padding and decode to string
-
-
-def receive_all(connection): # Receive all data from the connection until the client closes it
-    data = b"" 
+def _integer_cube_root(n):
+    x = 1 << ((n.bit_length() + 2) // 3)
     while True:
-        chunk = connection.recv(1024) 
-        if not chunk: # If no more data is received, break the loop
-            break
+        y = (2 * x + n // (x * x)) // 3
+        if y >= x:
+            return x
+        x = y
+
+
+def _first_primes(count):
+    primes, candidate = [], 2
+    while len(primes) < count:
+        if all(candidate % p for p in primes):
+            primes.append(candidate)
+        candidate += 1
+    return primes
+
+
+# Constants = first 32 bits of the fractional parts of the square roots (H0)
+# and cube roots (K) of the first primes, exactly as FIPS 180-4 defines them
+SHA256_H0 = [math.isqrt(p << 64) & 0xFFFFFFFF for p in _first_primes(8)]
+SHA256_K = [_integer_cube_root(p << 96) & 0xFFFFFFFF for p in _first_primes(64)]
+
+
+def _rotr(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+
+def sha256(message):
+    # Padding: 1 bit, zeros, then the 64-bit message length
+    bit_length = len(message) * 8
+    message = message + b"\x80"
+    message += b"\x00" * ((56 - len(message) % 64) % 64)
+    message += bit_length.to_bytes(8, "big")
+
+    h = list(SHA256_H0)
+    for start in range(0, len(message), 64):
+        chunk = message[start:start + 64]
+        w = [int.from_bytes(chunk[i:i + 4], "big") for i in range(0, 64, 4)]
+        for i in range(16, 64):
+            s0 = _rotr(w[i - 15], 7) ^ _rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            s1 = _rotr(w[i - 2], 17) ^ _rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w.append((w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF)
+
+        a, b, c, d, e, f, g, hh = h
+        for i in range(64):
+            S1 = _rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25)
+            ch = (e & f) ^ (~e & g)
+            temp1 = (hh + S1 + ch + SHA256_K[i] + w[i]) & 0xFFFFFFFF
+            S0 = _rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22)
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            temp2 = (S0 + maj) & 0xFFFFFFFF
+            hh, g, f, e = g, f, e, (d + temp1) & 0xFFFFFFFF
+            d, c, b, a = c, b, a, (temp1 + temp2) & 0xFFFFFFFF
+
+        h = [(x + y) & 0xFFFFFFFF for x, y in zip(h, [a, b, c, d, e, f, g, hh])]
+    return b"".join(x.to_bytes(4, "big") for x in h)
+
+
+# RSA digital signatures (RSASSA-PKCS1-v1_5 with SHA-256, RFC 8017)
+# Sign:   S = EM ^ d mod n      Verify: EM = S ^ e mod n
+# EM = 00 01 FF ... FF 00 || DigestInfo(SHA-256) || H(m)
+
+SHA256_DIGEST_INFO = bytes.fromhex("3031300D060960864801650304020105000420")
+
+
+def encode_hash_for_signature(message_hash, k):
+    t = SHA256_DIGEST_INFO + message_hash
+    return b"\x00\x01" + b"\xFF" * (k - len(t) - 3) + b"\x00" + t
+
+
+def rsa_sign(message, private_key, who):
+    n, d = private_key["n"], private_key["d"]
+    k = (n.bit_length() + 7) // 8
+    message_hash = sha256(message)
+    em = encode_hash_for_signature(message_hash, k)
+    signature = mod_pow(bytes_to_int(em), d, n)       # S = EM ^ d mod n
+    signature = int_to_bytes(signature, k)
+    print(f"\n  --- RSA signature by {who} (private key) ---")
+    print(f"  {'H(m) = SHA-256(data)':<26}: {to_hex(message_hash)}")
+    print(f"  {'Padded hash EM':<26}: {short(to_hex(em))}")
+    print(f"  {'S = EM^d mod n':<26}: {short(to_hex(signature))}")
+    return signature
+
+
+def rsa_verify(message, signature, public_key, who):
+    n, e = public_key["n"], public_key["e"]
+    k = (n.bit_length() + 7) // 8
+    print(f"\n  --- RSA signature check: {who} (public key) ---")
+    if len(signature) != k or bytes_to_int(signature) >= n:
+        print("  Signature has the wrong size -> INVALID")
+        return False
+    recovered = int_to_bytes(mod_pow(bytes_to_int(signature), e, n), k)   # EM = S^e mod n
+    message_hash = sha256(message)
+    expected = encode_hash_for_signature(message_hash, k)
+    valid = constant_time_equal(recovered, expected)
+    print(f"  {'Recomputed H(m)':<26}: {to_hex(message_hash)}")
+    print(f"  {'Hash inside S^e mod n':<26}: {to_hex(recovered[-32:])}")
+    print(f"  {'Result':<26}: {'VALID' if valid else 'INVALID'}")
+    return valid
+
+
+def certificate_body(certificate):
+    """Everything in the certificate except the CA's signature (this is what the CA signs)."""
+    return canonical_json({key: value for key, value in certificate.items() if key != "signature"})
+
+
+def public_key_from_certificate(certificate):
+    return {"n": int(certificate["public_key"]["n"], 16), "e": certificate["public_key"]["e"]}
+
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def load_private_key(path):
+    data = load_json(path)
+    return {"n": int(data["n"], 16), "e": data["e"], "d": int(data["d"], 16)}
+
+
+# HMAC-SHA256 and HKDF (RFC 2104 / RFC 5869): turn the DH secret into an AES key
+
+def hmac_sha256(key, message):
+    if len(key) > 64:
+        key = sha256(key)
+    key = key.ljust(64, b"\x00")
+    inner = bytes(b ^ 0x36 for b in key)
+    outer = bytes(b ^ 0x5C for b in key)
+    return sha256(outer + sha256(inner + message))
+
+
+def hkdf_sha256(input_key, salt, info, length=32):
+    prk = hmac_sha256(salt, input_key)                     # Extract
+    output, block, counter = b"", b"", 1
+    while len(output) < length:                            # Expand
+        block = hmac_sha256(prk, block + info + bytes([counter]))
+        output += block
+        counter += 1
+    return output[:length]
+
+
+# AES-256 (FIPS 197): 32-byte key, 16-byte blocks, 14 rounds
+# The state is 16 bytes stored column by column: state[row + 4 * column]
+def gf256_mul(a, b):
+    """Multiplication in GF(2^8) with the AES polynomial x^8 + x^4 + x^3 + x + 1."""
+    result = 0
+    while b:
+        if b & 1:
+            result ^= a
+        a <<= 1
+        if a & 0x100:
+            a ^= 0x11B
+        b >>= 1
+    return result
+
+
+def build_sbox():
+    """S-box = multiplicative inverse in GF(2^8), then the AES affine transformation."""
+    sbox = []
+    for x in range(256):
+        inverse = 0
+        if x != 0:
+            inverse = next(y for y in range(1, 256) if gf256_mul(x, y) == 1)
+        value = inverse
+        for shift in range(1, 5):
+            value ^= ((inverse << shift) | (inverse >> (8 - shift))) & 0xFF
+        sbox.append(value ^ 0x63)
+    return sbox
+
+
+SBOX = build_sbox()
+
+
+def aes256_key_expansion(key):
+    """Expands the 32-byte key into 15 round keys of 16 bytes (60 words)."""
+    words = [list(key[4 * i:4 * i + 4]) for i in range(8)]
+    rcon = 1
+    for i in range(8, 60):
+        temp = list(words[i - 1])
+        if i % 8 == 0:
+            temp = temp[1:] + temp[:1]                      # RotWord
+            temp = [SBOX[b] for b in temp]                  # SubWord
+            temp[0] ^= rcon                                 # Rcon
+            rcon = gf256_mul(rcon, 2)
+        elif i % 8 == 4:
+            temp = [SBOX[b] for b in temp]                  # extra SubWord in AES-256
+        words.append([words[i - 8][j] ^ temp[j] for j in range(4)])
+    return [bytes(words[4 * r] + words[4 * r + 1] + words[4 * r + 2] + words[4 * r + 3])
+            for r in range(15)]
+
+
+def sub_bytes(state):
+    return [SBOX[b] for b in state]
+
+
+def shift_rows(state):
+    # Row r moves r places to the left
+    return [state[r + 4 * ((c + r) % 4)] for c in range(4) for r in range(4)]
+
+
+def mix_columns(state):
+    out = []
+    for c in range(4):
+        a0, a1, a2, a3 = state[4 * c:4 * c + 4]
+        out += [gf256_mul(a0, 2) ^ gf256_mul(a1, 3) ^ a2 ^ a3,
+                a0 ^ gf256_mul(a1, 2) ^ gf256_mul(a2, 3) ^ a3,
+                a0 ^ a1 ^ gf256_mul(a2, 2) ^ gf256_mul(a3, 3),
+                gf256_mul(a0, 3) ^ a1 ^ a2 ^ gf256_mul(a3, 2)]
+    return out
+
+
+def add_round_key(state, round_key):
+    return [s ^ k for s, k in zip(state, round_key)]
+
+
+def state_hex(state):
+    return bytes(state).hex().upper()
+
+
+def aes256_encrypt_block(block, round_keys, show_rounds=False):
+    """Encrypts one 16-byte block. show_rounds=True prints every round."""
+    state = add_round_key(list(block), round_keys[0])
+    if show_rounds:
+        print(f"\n    --- AES-256 rounds for input block {to_hex(block)} ---")
+        print(f"    {'Round  0 AddRoundKey':<24}: {state_hex(state)}")
+    for rnd in range(1, 15):
+        state = sub_bytes(state)
+        if show_rounds and rnd == 1:
+            print(f"    {'Round  1 SubBytes':<24}: {state_hex(state)}")
+        state = shift_rows(state)
+        if show_rounds and rnd == 1:
+            print(f"    {'Round  1 ShiftRows':<24}: {state_hex(state)}")
+        if rnd != 14:                                       # last round has no MixColumns
+            state = mix_columns(state)
+            if show_rounds and rnd == 1:
+                print(f"    {'Round  1 MixColumns':<24}: {state_hex(state)}")
+        state = add_round_key(state, round_keys[rnd])
+        if show_rounds:
+            print(f"    {f'Round {rnd:2} output':<24}: {state_hex(state)}")
+    return bytes(state)
+
+# GCM mode (NIST SP 800-38D): counter-mode encryption + GHASH authentication tag
+
+def gf128_mul(x, y):
+    """Multiplication in GF(2^128) as GCM defines it (bit 0 = leftmost bit)."""
+    R = 0xE1 << 120
+    z, v = 0, y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        v = (v >> 1) ^ R if v & 1 else v >> 1
+    return z
+
+
+def ghash(h, aad, ciphertext):
+    def pad16(data):
+        return data + b"\x00" * ((16 - len(data) % 16) % 16)
+    data = (pad16(aad) + pad16(ciphertext)
+            + (len(aad) * 8).to_bytes(8, "big") + (len(ciphertext) * 8).to_bytes(8, "big"))
+    y = 0
+    for i in range(0, len(data), 16):
+        y = gf128_mul(y ^ bytes_to_int(data[i:i + 16]), h)
+    return int_to_bytes(y, 16)
+
+
+def inc32(counter_block):
+    """Adds 1 to the last 4 bytes of the counter block."""
+    low = (bytes_to_int(counter_block[12:]) + 1) % (1 << 32)
+    return counter_block[:12] + low.to_bytes(4, "big")
+
+
+def gcm_counter_mode(round_keys, j0, data, show_rounds, label_in, label_out, detail_bytes):
+    """CTR part of GCM. Prints the blocks that hold the transaction; the signature blocks are summarised."""
+    counter = inc32(j0)
+    output = b""
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        keystream = aes256_encrypt_block(counter, round_keys, show_rounds and i == 0)
+        result = bytes(a ^ b for a, b in zip(chunk, keystream))
+        if i < detail_bytes:
+            print(f"  Block {i // 16 + 1}: counter {to_hex(counter)}")
+            print(f"    {label_in:<12}: {to_hex(chunk)}")
+            print(f"    {'Keystream':<12}: {to_hex(keystream[:len(chunk)])}")
+            print(f"    {label_out:<12}: {to_hex(result)}")
+        output += result
+        counter = inc32(counter)
+    if len(data) > detail_bytes:
+        first = (detail_bytes + 15) // 16 + 1
+        last = (len(data) + 15) // 16
+        print(f"  Blocks {first}-{last}: the rest of the {len(data) - detail_bytes}-byte RSA signature,"
+              f" encrypted the same way with the next counters")
+    return output
+
+
+def aes_gcm_encrypt(round_keys, nonce, plaintext, aad, show_rounds=False, detail_bytes=None):
+    print("\n================ AES-256-GCM ENCRYPTION ================")
+    h = bytes_to_int(aes256_encrypt_block(bytes(16), round_keys))   # H = AES_K(0^128)
+    j0 = nonce + b"\x00\x00\x00\x01"                              # J0 = nonce || 1
+    print(f"  {'Nonce (96 bits)':<22}: {to_hex(nonce)}")
+    print(f"  {'AAD (not encrypted)':<22}: {aad.decode('utf-8', 'replace')}")
+    print(f"  {'H = AES(K, 0^128)':<22}: {int_to_bytes(h, 16).hex().upper()}")
+    print(f"  {'J0 = nonce || 1':<22}: {to_hex(j0)}")
+    if detail_bytes is None:
+        detail_bytes = len(plaintext)
+    ciphertext = gcm_counter_mode(round_keys, j0, plaintext, show_rounds, "Plaintext", "Ciphertext", detail_bytes)
+    s = ghash(h, aad, ciphertext)
+    tag = bytes(a ^ b for a, b in zip(aes256_encrypt_block(j0, round_keys), s))
+    print(f"  {'GHASH(H, AAD, C)':<22}: {to_hex(s)}")
+    print(f"  {'Tag = AES(K,J0) XOR S':<22}: {to_hex(tag)}")
+    return ciphertext, tag
+
+
+def aes_gcm_decrypt(round_keys, nonce, ciphertext, tag, aad, show_rounds=False, detail_bytes=None):
+    print("\n================ AES-256-GCM DECRYPTION ================")
+    h = bytes_to_int(aes256_encrypt_block(bytes(16), round_keys))
+    j0 = nonce + b"\x00\x00\x00\x01"
+    s = ghash(h, aad, ciphertext)
+    expected_tag = bytes(a ^ b for a, b in zip(aes256_encrypt_block(j0, round_keys), s))
+    print(f"  {'Nonce (96 bits)':<22}: {to_hex(nonce)}")
+    print(f"  {'AAD (not encrypted)':<22}: {aad.decode('utf-8', 'replace')}")
+    print(f"  {'Received tag':<22}: {to_hex(tag)}")
+    print(f"  {'Recomputed tag':<22}: {to_hex(expected_tag)}")
+    # The tag is checked BEFORE anything is decrypted
+    if not constant_time_equal(tag, expected_tag):
+        print(f"  {'Tag check':<22}: FAILED")
+        raise ValueError("Authentication tag mismatch")
+    print(f"  {'Tag check':<22}: OK (not modified)")
+    if detail_bytes is None:
+        detail_bytes = len(ciphertext)
+    return gcm_counter_mode(round_keys, j0, ciphertext, show_rounds, "Ciphertext", "Plaintext", detail_bytes)
+
+
+# Ephemeral Diffie-Hellman (RFC 3526, 2048-bit MODP group 14)
+# Public key = g^x mod p      Shared secret = (peer public)^x mod p
+
+DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74"
+    "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437"
+    "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05"
+    "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB"
+    "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718"
+    "3995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF", 16)
+DH_G = 2
+DH_Q = (DH_P - 1) // 2          # p is a safe prime: p = 2q + 1
+
+
+def dh_hex(value):
+    """DH values as 512 hex digits (2048 bits), keeping leading zeros."""
+    return format(value, "0512X")
+
+
+def dh_generate_private_key():
+    """A new random 256-bit private key for every session (ephemeral)."""
+    return secrets.randbelow(2 ** 256 - 2) + 2
+
+
+def dh_public_key(private_key):
+    return mod_pow(DH_G, private_key, DH_P)
+
+
+def dh_check_public_key(public_key):
+    """Rejects bad values an attacker could send (1, p-1, values outside the group)."""
+    return 2 <= public_key <= DH_P - 2 and mod_pow(public_key, DH_Q, DH_P) == 1
+
+
+def dh_shared_secret(peer_public_key, private_key):
+    if not dh_check_public_key(peer_public_key):
+        raise ValueError("Invalid Diffie-Hellman public key")
+    return mod_pow(peer_public_key, private_key, DH_P)
+
+
+def derive_session_key(shared_secret, client_nonce, server_nonce):
+    secret_bytes = int_to_bytes(shared_secret, 256)
+    return hkdf_sha256(secret_bytes, client_nonce + server_nonce,
+                       b"Legacy Bank MS3 AES-256-GCM session key", 32)
+
+
+# Message framing over TCP: 4-byte length, then the JSON message
+
+MAX_MESSAGE_SIZE = 1_000_000
+
+
+def send_message(connection, message):
+    data = json.dumps(message).encode("utf-8")
+    connection.sendall(len(data).to_bytes(4, "big") + data)
+
+
+def receive_exactly(connection, size):
+    data = b""
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("Connection closed")
         data += chunk
     return data
 
 
+def receive_message(connection):
+    size = int.from_bytes(receive_exactly(connection, 4), "big")
+    if size > MAX_MESSAGE_SIZE:
+        raise ValueError("Message too large")
+    return json.loads(receive_exactly(connection, size).decode("utf-8"))
+
+# End of manual cryptography
+
+HOST = "127.0.0.1"
+PORT = 8000
+SHOW_AES_ROUNDS = True          # print the 14 AES rounds for the first block of each message
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+PKI = os.path.join(BASE, "pki", "server")
+
+# Server keystore (its own private key + certificate) and truststore (client public keys)
+server_key = load_private_key(os.path.join(PKI, "server_private_key.json"))
+server_certificate = load_json(os.path.join(PKI, "server_certificate.json"))
+truststore = load_json(os.path.join(PKI, "truststore.json"))
+
+
+def handshake(connection):
+    """Signed ephemeral Diffie-Hellman. Returns the client id, session id and AES round keys."""
+    # Step 1: Client Hello
+    hello = receive_message(connection)
+    client_id = hello["client_id"]
+    client_nonce = bytes.fromhex(hello["client_nonce"])
+    print(f"\n[SERVER] Client Hello from '{client_id}'")
+    print(f"  {'Client nonce':<26}: {to_hex(client_nonce)}")
+
+    # Step 2: new DH key pair for THIS session only (ephemeral)
+    print("\n=============== EPHEMERAL DIFFIE-HELLMAN (SERVER) ===============")
+    print(f"  {'Group':<26}: RFC 3526 MODP group 14 ({DH_P.bit_length()}-bit p), g = {DH_G}")
+    b = dh_generate_private_key()
+    B = dh_public_key(b)
+    server_nonce = secrets.token_bytes(32)
+    print(f"  {'Private key b (random)':<26}: {b:064X} (256 bits)")
+    print(f"  {'Public key B = g^b mod p':<26}: {short(dh_hex(B))}")
+
+    # Step 3: sign the DH public key (with both nonces, so an old signature can't be replayed)
+    signed_data = client_nonce + server_nonce + int_to_bytes(B, 256)
+    signature = rsa_sign(signed_data, server_key, "Server")
+    send_message(connection, {
+        "type": "server_hello",
+        "certificate": server_certificate,
+        "server_nonce": to_hex(server_nonce),
+        "server_dh_public": dh_hex(B),
+        "signature": to_hex(signature),
+    })
+    print("\n[SERVER] Sent certificate + B + signature")
+
+    # Step 4: receive the client's DH public key and compute the shared secret
+    key_exchange = receive_message(connection)
+    A = int(key_exchange["client_dh_public"], 16)
+    print(f"\n[SERVER] {'Received A':<17}: {short(dh_hex(A))}")
+    shared_secret = dh_shared_secret(A, b)               # checks A, then A^b mod p
+    session_key = derive_session_key(shared_secret, client_nonce, server_nonce)
+    print(f"  {'Shared secret A^b mod p':<26}: {short(dh_hex(shared_secret))}")
+    print(f"  {'AES-256 session key':<26}: {to_hex(session_key)}")
+    b = None                                             # private key is no longer needed
+    return client_id, server_nonce, aes256_key_expansion(session_key)
+
+
+def handle_transactions(connection, client_id, session_id, round_keys):
+    last_seq = 0
+    while True:
+        try:
+            record = receive_message(connection)
+        except ConnectionError:
+            break
+        if record.get("type") == "close":
+            break
+
+        seq = record["seq"]
+        print(f"\n[SERVER] Transaction #{seq} received from '{record['client_id']}'")
+
+        # Replay protection: sequence numbers must always go up
+        if record["client_id"] != client_id or seq <= last_seq:
+            print("[SERVER] REJECTED: replayed or out-of-order message")
+            send_message(connection, {"type": "result", "seq": seq, "status": "rejected (replay)"})
+            continue
+
+        aad = f"{record['client_id']}|seq={seq}".encode("utf-8")
+        ciphertext = bytes.fromhex(record["ciphertext"])
+        signature_size = (int(truststore[client_id]["n"], 16).bit_length() + 7) // 8 if client_id in truststore else 256
+        print(f"Cipher text: {to_hex(ciphertext[:-signature_size])}  (+ {signature_size} encrypted signature bytes)")
+        try:
+            plaintext = aes_gcm_decrypt(round_keys, bytes.fromhex(record["nonce"]), ciphertext,
+                                        bytes.fromhex(record["tag"]), aad, SHOW_AES_ROUNDS,
+                                        detail_bytes=len(ciphertext) - signature_size)
+        except ValueError:
+            print("Message is corrupted! (authentication tag mismatch: tampered or wrong key)")
+            send_message(connection, {"type": "result", "seq": seq, "status": "rejected (tag)"})
+            continue
+        last_seq = seq
+
+        transaction = plaintext[:-signature_size].decode("utf-8")
+        signature = plaintext[-signature_size:]
+
+        # Verify the signatory with the client's public key from the local truststore
+        if client_id not in truststore:
+            print(f"[SERVER] REJECTED: '{client_id}' is not in the truststore")
+            send_message(connection, {"type": "result", "seq": seq, "status": "rejected (unknown client)"})
+            continue
+        client_public_key = {"n": int(truststore[client_id]["n"], 16), "e": truststore[client_id]["e"]}
+        signed_data = canonical_json({"client_id": client_id, "session_id": to_hex(session_id),
+                                      "seq": seq, "transaction": transaction})
+        if not rsa_verify(signed_data, signature, client_public_key,
+                          f"Client '{client_id}'"):
+            print("[SERVER] REJECTED: invalid signature, sender could not be verified")
+            send_message(connection, {"type": "result", "seq": seq, "status": "rejected (signature)"})
+            continue
+
+        print(f"\nPlain text: {transaction}")
+        print(f"[SERVER] Transaction #{seq} ACCEPTED (signed by '{client_id}')")
+        send_message(connection, {"type": "result", "seq": seq, "status": "accepted"})
+
+
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)   # Create a TCP socket
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) # Allow the socket to be reused immediately after the program exits
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind((HOST, PORT))
 server.listen(1)
 print(f"[SERVER] Mainframe listening on {HOST}:{PORT} ...")
@@ -337,16 +588,13 @@ print(f"[SERVER] Mainframe listening on {HOST}:{PORT} ...")
 while True:
     connection, address = server.accept()
     print(f"\n[SERVER] Connection from {address[0]}:{address[1]}")
-
-    ciphertext = receive_all(connection)
-    connection.close()
-
-    print(f"Cipher text: {ciphertext.hex().upper()}")
-    # One line per 8-byte block, so identical blocks are easy to spot (Appendix B)
-    for i in range(0, len(ciphertext), 8):
-        print(f"  Block {i // 8 + 1}: {ciphertext[i:i + 8].hex().upper()}") # Print each 8-byte block in hex format
-
+    round_keys = None
     try:
-        print(f"Plain text: {decrypt(ciphertext)}")
-    except ValueError:
-        print("Message is corrupted! (wrong key or bad padding)")
+        client_id, session_id, round_keys = handshake(connection)
+        handle_transactions(connection, client_id, session_id, round_keys)
+    except (ConnectionError, ValueError, KeyError) as error:
+        print(f"[SERVER] Session aborted: {error}")
+    finally:
+        connection.close()
+        round_keys = None                                   # session key is erased
+        print("[SERVER] Session closed. Ephemeral DH key and session key erased.")
